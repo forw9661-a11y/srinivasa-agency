@@ -22,6 +22,9 @@ function errorText(error) {
   if (!error.response) return 'Network error: unable to reach the server';
   return error.response?.data?.message || 'The server could not complete the request';
 }
+function transactionLabel(type) {
+  return type === 'FULL' ? 'FULL — Issued' : 'EMPTY — Returned';
+}
 
 function AuthPage({ mode }) {
   const { login, register } = useAuth();
@@ -118,7 +121,7 @@ function TransactionTable({ rows = [], compact = false, onDelete }) {
     <div className="table-wrap"><table><thead><tr><th>Date</th><th>Party</th><th>Cylinder</th><th>Type</th>{!compact && <th>Remarks</th>}<th>Qty</th>{onDelete && <th>Actions</th>}</tr></thead>
       <tbody>{rows.map(r => <tr key={r._id}>
         <td>{new Date(r.transactionDate).toLocaleDateString()}</td><td>{r.partyId?.name || '-'}</td><td><strong>{r.cylinderId?.cylinderNumber || '-'}</strong></td>
-        <td><span className={`badge ${r.transactionType === 'FULL' ? 'blue' : 'green'}`}>{r.transactionType}</span></td>
+        <td><span className={`badge ${r.transactionType === 'FULL' ? 'blue' : 'green'}`}>{transactionLabel(r.transactionType)}</span></td>
         {!compact && <td>{r.notes || '-'}</td>}<td>{r.quantity || 1}</td>
         {onDelete && <td><button className="icon-button danger" onClick={() => onDelete(r)}><Trash2 size={16}/></button></td>}
       </tr>)}</tbody></table>{rows.length === 0 && <div className="empty-state">No transactions found</div>}</div>
@@ -327,7 +330,7 @@ function DateWise() {
   };
   const full=rows.filter(r=>r.transactionType==='FULL').reduce((n,r)=>n+(r.quantity||1),0);
   const empty=rows.filter(r=>r.transactionType==='EMPTY').reduce((n,r)=>n+(r.quantity||1),0);
-  const exportPdf=()=>{const doc=new jsPDF();doc.text('Date-wise Transactions',14,14);doc.text(`${start} to ${end}`,14,22);autoTable(doc,{startY:30,head:[['Date','Party','Cylinder','Type','Qty','Remarks']],body:rows.map(r=>[new Date(r.transactionDate).toLocaleDateString(),r.partyId?.name,r.cylinderId?.cylinderNumber,r.transactionType,r.quantity||1,r.notes||''])});doc.save('date-report.pdf');};
+  const exportPdf=()=>{const doc=new jsPDF();doc.text('Date-wise Transactions',14,14);doc.text(`${start} to ${end}`,14,22);autoTable(doc,{startY:30,head:[['Date','Party','Cylinder','Transaction (Issued / Returned)','Qty','Remarks']],body:rows.map(r=>[new Date(r.transactionDate).toLocaleDateString(),r.partyId?.name,r.cylinderId?.cylinderNumber,transactionLabel(r.transactionType),r.quantity||1,r.notes||''])});doc.save('date-report.pdf');};
   return <>
     <PageHeader title="Date-Wise Report" subtitle="Transaction totals for a selected period" action={<button className="button secondary" onClick={exportPdf}><Download size={16}/> Export PDF</button>} />
     <div className="filter-card"><div className="form-grid"><label>Start date<input type="date" value={start} onChange={e=>setStart(e.target.value)}/></label><label>End date<input type="date" value={end} onChange={e=>setEnd(e.target.value)}/></label></div><div className="preset-row"><button onClick={()=>preset('today')}>Today</button><button onClick={()=>preset('yesterday')}>Yesterday</button><button onClick={()=>preset('week')}>This week</button><button onClick={()=>preset('month')}>This month</button></div></div>
@@ -342,7 +345,7 @@ function Logs() {
   const load=()=>api.get('/transactions',{params:{search,status,startDate:start,endDate:end,page,limit:25}}).then(r=>{setRows(r.data.rows);setPages(r.data.pages)}).catch(console.error);
   useEffect(() => { load(); }, [search,status,start,end,page]);
   const remove=async(r)=>{if(!window.confirm('Delete this transaction? This action is recorded in the audit log.'))return;try{await api.delete(`/transactions/${r._id}`);load();}catch(e){alert(errorText(e));}};
-  const exportExcel=async()=>{const wb=new ExcelJS.Workbook();const ws=wb.addWorksheet('Transactions');ws.columns=[{header:'Date',key:'date',width:14},{header:'Party',key:'party',width:24},{header:'Cylinder',key:'cylinder',width:16},{header:'Type',key:'type',width:12},{header:'Quantity',key:'quantity',width:12},{header:'Remarks',key:'remarks',width:30}];rows.forEach(r=>ws.addRow({date:new Date(r.transactionDate).toLocaleDateString(),party:r.partyId?.name,cylinder:r.cylinderId?.cylinderNumber,type:r.transactionType,quantity:r.quantity||1,remarks:r.notes||''}));const buffer=await wb.xlsx.writeBuffer();const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([buffer]));a.download='transaction-report.xlsx';a.click();};
+  const exportExcel=async()=>{const wb=new ExcelJS.Workbook();const ws=wb.addWorksheet('Transactions');ws.columns=[{header:'Date',key:'date',width:14},{header:'Party',key:'party',width:24},{header:'Cylinder',key:'cylinder',width:16},{header:'Transaction (Issued / Returned)',key:'type',width:32},{header:'Quantity',key:'quantity',width:12},{header:'Remarks',key:'remarks',width:30}];rows.forEach(r=>ws.addRow({date:new Date(r.transactionDate).toLocaleDateString(),party:r.partyId?.name,cylinder:r.cylinderId?.cylinderNumber,type:transactionLabel(r.transactionType),quantity:r.quantity||1,remarks:r.notes||''}));const buffer=await wb.xlsx.writeBuffer();const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([buffer]));a.download='transaction-report.xlsx';a.click();};
   return <>
     <PageHeader title="All Logs" subtitle="Complete transaction history" action={<button className="button secondary" onClick={exportExcel}><Download size={16}/> Export Excel</button>} />
     <section className="panel"><div className="toolbar"><div className="search-box"><Search size={17}/><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search cylinder number"/></div><select value={status} onChange={e=>setStatus(e.target.value)}><option value="">All types</option><option value="FULL">FULL</option><option value="EMPTY">EMPTY</option></select><input type="date" value={start} onChange={e=>setStart(e.target.value)}/><input type="date" value={end} onChange={e=>setEnd(e.target.value)}/></div><TransactionTable rows={rows} onDelete={remove}/><div className="pagination"><button disabled={page<=1} onClick={()=>setPage(page-1)}>Previous</button><span>Page {page} of {pages}</span><button disabled={page>=pages} onClick={()=>setPage(page+1)}>Next</button></div></section>
