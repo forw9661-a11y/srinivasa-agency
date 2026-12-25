@@ -19,7 +19,8 @@ function Protected({ children }) {
   return user ? children : <Navigate to="/login" replace />;
 }
 function errorText(error) {
-  if (!error.response) return 'Network error: unable to reach the server';
+  if (error.isAxiosError && !error.response) return 'Network error: unable to reach the server';
+  if (!error.response && error.message) return error.message;
   return error.response?.data?.message || 'The server could not complete the request';
 }
 function transactionLabel(type) {
@@ -74,6 +75,35 @@ function AuthPage({ mode }) {
 
 function PageHeader({ title, subtitle, action }) {
   return <div className="page-header"><div><h1>{title}</h1>{subtitle && <p>{subtitle}</p>}</div>{action}</div>;
+}
+
+function parseCsvRows(text) {
+  const rows = [];
+  let row = [];
+  let cell = '';
+  let quoted = false;
+  const source = text.replace(/^\uFEFF/, '');
+  for (let i = 0; i < source.length; i += 1) {
+    const char = source[i];
+    if (char === '"' && quoted && source[i + 1] === '"') {
+      cell += '"';
+      i += 1;
+    } else if (char === '"') {
+      quoted = !quoted;
+    } else if (char === ',' && !quoted) {
+      row.push(cell); cell = '';
+    } else if ((char === '\n' || char === '\r') && !quoted) {
+      if (char === '\r' && source[i + 1] === '\n') i += 1;
+      row.push(cell);
+      if (row.some(value => value.trim())) rows.push(row);
+      row = []; cell = '';
+    } else {
+      cell += char;
+    }
+  }
+  row.push(cell);
+  if (row.some(value => value.trim())) rows.push(row);
+  return rows;
 }
 
 function useLoad(url, setter) {
@@ -140,6 +170,7 @@ function DataEntry() {
   const [notes, setNotes] = useState('');
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
+  const [importBusy, setImportBusy] = useState(false);
   const loadParties = () => api.get('/parties').then(r => setParties(r.data)).catch(() => {});
   useEffect(() => { loadParties(); }, []);
   const createParty = async () => {
@@ -159,10 +190,99 @@ function DataEntry() {
     const unique = [...new Set(values)];
     setRows(unique.map(cylinderNumber => ({ cylinderNumber, quantity: 1, notes })));
   };
+  const importFile = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    setError('');
+    setMessage('');
+    setImportBusy(true);
+    try {
+      let sourceRows;
+      if (file.name.toLowerCase().endsWith('.csv')) {
+        sourceRows = parseCsvRows(await file.text());
+      } else if (file.name.toLowerCase().endsWith('.xlsx')) {
+        const workbook = new ExcelJS.Workbook();
+        await workbook.xlsx.load(await file.arrayBuffer());
+        const worksheet = workbook.worksheets[0];
+        if (!worksheet) throw new Error('The workbook has no worksheets');
+        sourceRows = [];
+        worksheet.eachRow(row => {
+          sourceRows.push(row.values.slice(1).map(cell => {
+            if (cell == null) return '';
+            if (typeof cell === 'object') {
+              if (cell.richText) return cell.richText.map(part => part.text).join('');
+              return cell.text ?? cell.result ?? cell.value ?? '';
+            }
+            return cell;
+          }));
+        });
+      } else {
+        throw new Error('Choose a .csv or .xlsx file');
+      }
+
+      const normalizeHeader = value => String(value ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
+      const firstRow = sourceRows[0] || [];
+      const headerKeys = firstRow.map(normalizeHeader);
+      const cylinderHeaders = ['cylindernumber', 'cylinderno', 'cylinder', 'cylinderid', 'identifier'];
+      const headerRow = headerKeys.some(value => cylinderHeaders.includes(value));
+      const cylinderIndex = headerRow ? headerKeys.findIndex(value => cylinderHeaders.includes(value)) : 0;
+      const quantityIndex = headerRow ? headerKeys.findIndex(value => ['quantity', 'qty'].includes(value)) : -1;
+      const notesIndex = headerRow ? headerKeys.findIndex(value => ['notes', 'remarks', 'remark'].includes(value)) : -1;
+      const dataRows = sourceRows.slice(headerRow ? 1 : 0);
+      const imported = [];
+      const invalid = [];
+      dataRows.forEach((sourceRow, index) => {
+        const cylinderNumber = String(sourceRow[cylinderIndex] ?? '').trim();
+        if (!cylinderNumber) {
+          if (sourceRow.some(value => String(value ?? '').trim())) invalid.push(`Row ${index + (headerRow ? 2 : 1)}: cylinder number is missing`);
+          return;
+        }
+        const rawQuantity = quantityIndex >= 0 ? sourceRow[quantityIndex] : 1;
+        const quantity = rawQuantity === '' || rawQuantity == null ? 1 : Number(rawQuantity);
+        if (!Number.isInteger(quantity) || quantity < 1) {
+          invalid.push(`Row ${index + (headerRow ? 2 : 1)}: quantity must be a positive whole number`);
+          return;
+        }
+        imported.push({
+          cylinderNumber,
+          quantity,
+          notes: notesIndex >= 0 ? String(sourceRow[notesIndex] ?? '').trim() : notes
+        });
+      });
+      const seen = new Set(rows.map(row => row.cylinderNumber.trim().toLowerCase()));
+      imported.forEach(row => {
+        const key = row.cylinderNumber.toLowerCase();
+        if (seen.has(key)) invalid.push(`Duplicate cylinder number: ${row.cylinderNumber}`);
+        seen.add(key);
+      });
+      if (invalid.length) throw new Error(`Import validation failed: ${invalid.slice(0, 5).join('; ')}`);
+      if (!imported.length) throw new Error('No cylinder rows were found in the selected file');
+      setRows(current => [...current, ...imported]);
+      setMessage(`Imported ${imported.length} cylinder row(s) for review. Party, date and status come from Transaction details.`);
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setImportBusy(false);
+    }
+  };
+  const downloadImportTemplate = () => {
+    const blob = new Blob(['Cylinder Number,Quantity,Notes\r\n765,1,Optional remarks\r\n'], { type: 'text/csv;charset=utf-8' });
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = 'cylinder-entry-template.csv';
+    link.click();
+    URL.revokeObjectURL(link.href);
+  };
   const save = async () => {
     setMessage(''); setError('');
     if (!partyId) return setError('Select a party');
     if (!rows.length) return setError('Add at least one cylinder');
+    if (rows.some(row => !row.cylinderNumber.trim() || !Number.isInteger(Number(row.quantity)) || Number(row.quantity) < 1))
+      return setError('Each cylinder needs an identifier and a positive whole-number quantity');
+    const numbers = rows.map(row => row.cylinderNumber.trim().toLowerCase());
+    if (new Set(numbers).size !== numbers.length)
+      return setError('Duplicate cylinder numbers are present. Remove duplicates before saving.');
     try {
       await api.post('/transactions/bulk', { entries: rows.map(r => ({ partyId, cylinderNumber: r.cylinderNumber, transactionDate: date, transactionType: type, quantity: r.quantity, notes: r.notes })) });
       setMessage(`${rows.length} transaction(s) saved successfully`);
@@ -202,6 +322,11 @@ function DataEntry() {
           <div className="panel-header"><div><h2>Quick Paste</h2><p>Comma, space or new-line separated</p></div></div>
           <textarea className="paste-box" value={paste} onChange={e => setPaste(e.target.value)} placeholder="756, 785, 796&#10;801 805" />
           <button className="button primary full" onClick={fillSlots}><Plus size={17}/> Fill Slots</button>
+          <div className="import-actions">
+            <label className="button secondary import-file-button"><Upload size={16}/>{importBusy?'Importing...':'Import CSV / Excel'}<input type="file" accept=".csv,.xlsx" onChange={importFile} disabled={importBusy}/></label>
+            <button type="button" className="text-button" onClick={downloadImportTemplate}>Download template</button>
+          </div>
+          <p className="import-help">File columns: Cylinder Number, Quantity, Notes. Party, date and status use the transaction details above.</p>
         </section>
       </div>
       <section className="panel">
@@ -212,7 +337,7 @@ function DataEntry() {
           <input value={r.notes} onChange={e => setRows(rows.map((x,j) => j === i ? {...x,notes:e.target.value} : x))} placeholder="Remarks" />
           <button className="icon-button danger" onClick={() => setRows(rows.filter((_,j) => j !== i))}><Trash2 size={17}/></button>
         </div>)}
-        {rows.length === 0 && <div className="empty-state">Paste cylinder identifiers, then click Fill Slots.</div>}
+        {rows.length === 0 && <div className="empty-state">Paste cylinder numbers or import a CSV / Excel file, then review the entries.</div>}
         {rows.length > 0 && <div className="save-bar"><button className="button primary" onClick={save}>Save {rows.length} Entry(ies)</button></div>}
       </section>
     </>
