@@ -1,7 +1,11 @@
 import axios from 'axios';
 
 const api = axios.create({
-  baseURL: import.meta.env.VITE_API_URL || 'http://localhost:5000/api'
+  baseURL: (import.meta.env.VITE_API_URL || (
+    import.meta.env.PROD
+      ? 'https://srinivasa-agency.onrender.com/api'
+      : 'http://localhost:5000/api'
+  )).replace(/\/+$/, '')
 });
 
 api.interceptors.request.use((config) => {

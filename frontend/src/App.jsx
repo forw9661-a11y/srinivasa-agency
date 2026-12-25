@@ -18,7 +18,10 @@ function Protected({ children }) {
   if (loading) return <div className="page-loader">Loading...</div>;
   return user ? children : <Navigate to="/login" replace />;
 }
-function errorText(error) { return error.response?.data?.message || error.message || 'Something went wrong'; }
+function errorText(error) {
+  if (!error.response) return 'Network error: unable to reach the server';
+  return error.response?.data?.message || 'The server could not complete the request';
+}
 
 function AuthPage({ mode }) {
   const { login, register } = useAuth();
@@ -389,10 +392,12 @@ export default function App() {
     <Route path="/forgot-password" element={<AuthPage mode="forgot"/>}/>
     <Route element={<Protected><Layout/></Protected>}>
       <Route path="/" element={<Dashboard/>}/>
+      <Route path="/dashboard" element={<Dashboard/>}/>
       <Route path="/entry" element={<DataEntry/>}/>
       <Route path="/cylinders" element={<Cylinders/>}/>
       <Route path="/parties" element={<Parties/>}/>
       <Route path="/dates" element={<DateWise/>}/>
+      <Route path="/date-wise" element={<DateWise/>}/>
       <Route path="/logs" element={<Logs/>}/>
       <Route path="/backup" element={<Backup/>}/>
       <Route path="/profile" element={<Profile/>}/>
