@@ -106,6 +106,40 @@ function parseCsvRows(text) {
   return rows;
 }
 
+function importDateValue(value) {
+  const toIsoDate = (yearValue, monthValue, dayValue) => {
+    const year = Number(yearValue);
+    const month = Number(monthValue);
+    const day = Number(dayValue);
+    const date = new Date(Date.UTC(year, month - 1, day));
+    if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return '';
+    return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  };
+  if (value instanceof Date && !Number.isNaN(value.getTime())) {
+    return `${value.getUTCFullYear()}-${String(value.getUTCMonth() + 1).padStart(2, '0')}-${String(value.getUTCDate()).padStart(2, '0')}`;
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    const date = new Date(Math.round((value - 25569) * 86400000));
+    return Number.isNaN(date.getTime()) ? '' : date.toISOString().slice(0, 10);
+  }
+  const text = String(value ?? '').trim();
+  if (!text) return '';
+  let match = text.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
+  if (match) return toIsoDate(match[1], match[2], match[3]);
+  match = text.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/);
+  if (match) return toIsoDate(match[3], match[2], match[1]);
+  const parsed = new Date(text);
+  return Number.isNaN(parsed.getTime()) ? '' : parsed.toISOString().slice(0, 10);
+}
+
+function normalizePartyName(name) {
+  return String(name ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function hasControlCharacters(value) {
+  return Array.from(value).some(character => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127);
+}
+
 function useLoad(url, setter) {
   useEffect(() => { api.get(url).then(r => setter(r.data)).catch(console.error); }, [url, setter]);
 }
@@ -171,8 +205,12 @@ function DataEntry() {
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [importBusy, setImportBusy] = useState(false);
-  const loadParties = () => api.get('/parties').then(r => setParties(r.data)).catch(() => {});
-  useEffect(() => { loadParties(); }, []);
+  const [importPreview, setImportPreview] = useState(null);
+  const loadParties = () => api.get('/parties').then(r => { setParties(r.data); return r.data; }).catch(err => {
+    setError(errorText(err));
+    throw err;
+  });
+  useEffect(() => { loadParties().catch(() => {}); }, []);
   const createParty = async () => {
     setError('');
     if (!partyForm.name.trim()) return setError('Party name is required');
@@ -197,6 +235,7 @@ function DataEntry() {
     setError('');
     setMessage('');
     setImportBusy(true);
+    setImportPreview(null);
     try {
       let sourceRows;
       if (file.name.toLowerCase().endsWith('.csv')) {
@@ -210,6 +249,7 @@ function DataEntry() {
         worksheet.eachRow(row => {
           sourceRows.push(row.values.slice(1).map(cell => {
             if (cell == null) return '';
+            if (cell instanceof Date) return cell;
             if (typeof cell === 'object') {
               if (cell.richText) return cell.richText.map(part => part.text).join('');
               return cell.text ?? cell.result ?? cell.value ?? '';
@@ -220,54 +260,150 @@ function DataEntry() {
       } else {
         throw new Error('Choose a .csv or .xlsx file');
       }
+      if (sourceRows.length > 5001) throw new Error('Import is limited to 5,000 data rows per file');
 
       const normalizeHeader = value => String(value ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
       const firstRow = sourceRows[0] || [];
       const headerKeys = firstRow.map(normalizeHeader);
-      const cylinderHeaders = ['cylindernumber', 'cylinderno', 'cylinder', 'cylinderid', 'identifier'];
-      const headerRow = headerKeys.some(value => cylinderHeaders.includes(value));
-      const cylinderIndex = headerRow ? headerKeys.findIndex(value => cylinderHeaders.includes(value)) : 0;
-      const quantityIndex = headerRow ? headerKeys.findIndex(value => ['quantity', 'qty'].includes(value)) : -1;
-      const notesIndex = headerRow ? headerKeys.findIndex(value => ['notes', 'remarks', 'remark'].includes(value)) : -1;
+      const aliases = {
+        cylinder: ['cylindernumber', 'cylinderno', 'cylinder', 'cylinderid', 'identifier'],
+        party: ['partyname', 'party', 'customername', 'customer'],
+        date: ['filldate', 'date', 'issuedate', 'transactiondate'],
+        status: ['statusconsent', 'status', 'transactiontype', 'type'],
+        emptyDate: ['emptydate', 'returndate', 'return_date'],
+        quantity: ['quantity', 'qty'],
+        notes: ['notes', 'remarks', 'remark', 'notesremarks']
+      };
+      const headerRow = headerKeys.some(value => Object.values(aliases).some(names => names.includes(value)));
+      const indexOf = name => headerRow ? headerKeys.findIndex(value => aliases[name].includes(value)) : -1;
+      const cylinderIndex = headerRow ? indexOf('cylinder') : 0;
+      const partyIndex = indexOf('party');
+      const dateIndex = indexOf('date');
+      const statusIndex = indexOf('status');
+      const emptyDateIndex = indexOf('emptyDate');
+      const quantityIndex = indexOf('quantity');
+      const notesIndex = indexOf('notes');
       const dataRows = sourceRows.slice(headerRow ? 1 : 0);
+      const currentParties = await loadParties();
+      const partyByName = new Map();
+      currentParties.forEach(party => {
+        const key = normalizePartyName(party.name);
+        if (!partyByName.has(key)) partyByName.set(key, party);
+      });
+      const fallbackParty = currentParties.find(party => party._id === partyId);
       const imported = [];
       const invalid = [];
+      const previewRows = [];
+      const seen = new Set();
       dataRows.forEach((sourceRow, index) => {
+        const rowNumber = index + (headerRow ? 2 : 1);
         const cylinderNumber = String(sourceRow[cylinderIndex] ?? '').trim();
-        if (!cylinderNumber) {
-          if (sourceRow.some(value => String(value ?? '').trim())) invalid.push(`Row ${index + (headerRow ? 2 : 1)}: cylinder number is missing`);
-          return;
-        }
+        if (!cylinderNumber && !sourceRow.some(value => String(value ?? '').trim())) return;
+        const rowErrors = [];
+        if (!cylinderNumber || cylinderNumber.length > 100 || hasControlCharacters(cylinderNumber))
+          rowErrors.push(`Row ${rowNumber}: cylinder number is missing or invalid`);
+        const rawPartyName = partyIndex >= 0 ? String(sourceRow[partyIndex] ?? '').trim().replace(/\s+/g, ' ') : fallbackParty?.name || '';
+        if (!rawPartyName || rawPartyName.length > 120 || hasControlCharacters(rawPartyName))
+          rowErrors.push(`Row ${rowNumber}: party name is missing or invalid${partyIndex < 0 && !rawPartyName ? ' and no party is selected in Transaction details' : ''}`);
+        const party = partyByName.get(normalizePartyName(rawPartyName));
+        const rawStatus = statusIndex >= 0 ? String(sourceRow[statusIndex] ?? '').trim() : type;
+        let transactionType = '';
+        const fullStatus = /^(full|issued|full\s*\(issued\))$/i.test(rawStatus) || /\bfull\b|\bissued\b/i.test(rawStatus);
+        const emptyStatus = /^(empty|returned|empty\s*\(returned\))$/i.test(rawStatus) || /\bempty\b|\breturned\b/i.test(rawStatus);
+        if (fullStatus !== emptyStatus) transactionType = fullStatus ? 'FULL' : 'EMPTY';
+        if (!transactionType) rowErrors.push(`Row ${rowNumber}: status must identify FULL (Issued) or EMPTY (Returned)`);
         const rawQuantity = quantityIndex >= 0 ? sourceRow[quantityIndex] : 1;
         const quantity = rawQuantity === '' || rawQuantity == null ? 1 : Number(rawQuantity);
-        if (!Number.isInteger(quantity) || quantity < 1) {
-          invalid.push(`Row ${index + (headerRow ? 2 : 1)}: quantity must be a positive whole number`);
-          return;
-        }
-        imported.push({
+        if (!Number.isInteger(quantity) || quantity < 1 || quantity > 1000000) rowErrors.push(`Row ${rowNumber}: quantity must be a positive whole number no greater than 1,000,000`);
+        const fillDate = dateIndex >= 0 ? importDateValue(sourceRow[dateIndex]) : date;
+        const emptyDate = emptyDateIndex >= 0 ? importDateValue(sourceRow[emptyDateIndex]) : '';
+        const genericDateColumn = headerRow && dateIndex >= 0 && headerKeys[dateIndex] === 'date';
+        const transactionDate = transactionType === 'EMPTY'
+          ? emptyDate || (dateIndex < 0 || genericDateColumn ? fillDate : '')
+          : fillDate;
+        if (!transactionDate) rowErrors.push(`Row ${rowNumber}: a valid ${transactionType === 'EMPTY' ? 'empty/return or fill' : 'fill/issue'} date is required`);
+        const notesValue = notesIndex >= 0 ? String(sourceRow[notesIndex] ?? '').trim() : notes;
+        if (notesValue.length > 5000) rowErrors.push(`Row ${rowNumber}: notes exceed 5,000 characters`);
+        const duplicateKey = `${normalizePartyName(rawPartyName)}|${cylinderNumber.toLowerCase()}|${transactionDate}|${transactionType}`;
+        if (seen.has(duplicateKey)) rowErrors.push(`Row ${rowNumber}: duplicate ${transactionType} entry for cylinder ${cylinderNumber}`);
+        seen.add(duplicateKey);
+        const previewRow = {
+          rowNumber,
+          partyName: rawPartyName || `Missing party (row ${rowNumber})`,
+          normalizedParty: normalizePartyName(rawPartyName),
+          isNewParty: !!rawPartyName && !party,
           cylinderNumber,
           quantity,
-          notes: notesIndex >= 0 ? String(sourceRow[notesIndex] ?? '').trim() : notes
-        });
+          fillDate,
+          emptyDate,
+          transactionDate,
+          transactionType,
+          rawStatus,
+          notes: notesValue,
+          validationErrors: rowErrors
+        };
+        if (rowErrors.length) {
+          invalid.push(...rowErrors);
+          previewRows.push(previewRow);
+          return;
+        }
+        imported.push(previewRow);
+        previewRows.push(previewRow);
       });
-      const seen = new Set(rows.map(row => row.cylinderNumber.trim().toLowerCase()));
-      imported.forEach(row => {
-        const key = row.cylinderNumber.toLowerCase();
-        if (seen.has(key)) invalid.push(`Duplicate cylinder number: ${row.cylinderNumber}`);
-        seen.add(key);
+      const grouped = new Map();
+      previewRows.forEach(entry => {
+        const key = entry.normalizedParty || `missing-row-${entry.rowNumber}`;
+        const group = grouped.get(key) || { name: entry.partyName, quantity: 0, entries: [] };
+        if (Number.isInteger(entry.quantity) && entry.quantity > 0) group.quantity += entry.quantity;
+        group.entries.push(entry);
+        grouped.set(key, group);
       });
-      if (invalid.length) throw new Error(`Import validation failed: ${invalid.slice(0, 5).join('; ')}`);
-      if (!imported.length) throw new Error('No cylinder rows were found in the selected file');
-      setRows(current => [...current, ...imported]);
-      setMessage(`Imported ${imported.length} cylinder row(s) for review. Party, date and status come from Transaction details.`);
+      setImportPreview({
+        entries: imported,
+        errors: invalid,
+        serverError: '',
+        groups: [...grouped.values()],
+        missingParties: [...new Map(previewRows.filter(entry => entry.isNewParty).map(entry => [entry.normalizedParty, entry.partyName])).values()],
+        partyCount: new Set(previewRows.map(entry => entry.normalizedParty).filter(Boolean)).size,
+        totalQuantity: previewRows.reduce((sum, entry) => sum + (Number.isInteger(entry.quantity) && entry.quantity > 0 ? entry.quantity : 0), 0),
+        invalidRowCount: new Set(previewRows.filter(entry => entry.validationErrors.length).map(entry => entry.rowNumber)).size
+      });
+      if (!imported.length && !invalid.length) throw new Error('No cylinder rows were found in the selected file');
     } catch (err) {
       setError(errorText(err));
     } finally {
       setImportBusy(false);
     }
   };
+  const confirmImport = async () => {
+    if (!importPreview || importPreview.errors.length || !importPreview.entries.length) return;
+    const newPartyText = importPreview.missingParties.length
+      ? ` This will create ${importPreview.missingParties.length} missing party record(s).`
+      : '';
+    if (!window.confirm(`Import ${importPreview.entries.length} transaction rows for ${importPreview.partyCount} parties?${newPartyText}`)) return;
+    setImportBusy(true);
+    setError('');
+    try {
+      const { data } = await api.post('/transactions/import', {
+        entries: importPreview.entries.map(({ rowNumber, partyName, cylinderNumber, quantity, transactionDate, transactionType, notes: entryNotes }) => ({
+          rowNumber, partyName, cylinderNumber, quantity, transactionDate, transactionType, notes: entryNotes
+        })),
+        createMissingParties: importPreview.missingParties.length > 0
+      });
+      const breakdown = (data.parties || []).map(party => `${party.name}: ${party.entries} entries`).join(' · ');
+      setMessage(`${data.message}. ${breakdown}${breakdown ? ' · ' : ''}Waiting for return: ${data.summary.waiting} · Returned: ${data.summary.returned}`);
+      setImportPreview(null);
+      await loadParties();
+    } catch (err) {
+      const serverErrors = err.response?.data?.errors;
+      if (serverErrors?.length) setImportPreview(current => ({ ...current, errors: serverErrors }));
+      else setImportPreview(current => ({ ...current, serverError: errorText(err) }));
+    } finally {
+      setImportBusy(false);
+    }
+  };
   const downloadImportTemplate = () => {
-    const blob = new Blob(['Cylinder Number,Quantity,Notes\r\n765,1,Optional remarks\r\n'], { type: 'text/csv;charset=utf-8' });
+    const blob = new Blob(['Cylinder Number,Fill Date,Party Name,Status / Consent,Empty Date,Quantity,Notes / Remarks\r\n'], { type: 'text/csv;charset=utf-8' });
     const link = document.createElement('a');
     link.href = URL.createObjectURL(blob);
     link.download = 'cylinder-entry-template.csv';
@@ -294,6 +430,27 @@ function DataEntry() {
       <PageHeader title="Data Entry" subtitle="Add single or bulk cylinder transactions" />
       {message && <div className="alert success"><CheckCircle2 size={18}/>{message}</div>}
       {error && <div className="alert error"><XCircle size={18}/>{error}</div>}
+      {importPreview && <div className="modal-backdrop"><div className="modal import-review">
+        <div className="modal-header"><div><h2>Review cylinder import</h2><p>Confirm the party and transaction details before saving.</p></div><button className="icon-button" onClick={() => setImportPreview(null)} disabled={importBusy}>×</button></div>
+        <div className="import-summary-cards">
+          <div><strong>{importPreview.totalQuantity}</strong><span>Total cylinders</span></div>
+          <div><strong>{importPreview.partyCount}</strong><span>Distinct parties</span></div>
+          <div><strong>{importPreview.entries.length}</strong><span>Importable rows</span></div>
+          <div><strong>{importPreview.invalidRowCount}</strong><span>Rows with errors</span></div>
+        </div>
+        {!!importPreview.missingParties.length && <div className="alert warning"><strong>{importPreview.missingParties.length} missing party record(s) will be created after confirmation.</strong> Review the highlighted party groups below.</div>}
+        {importPreview.serverError && <div className="alert error">{importPreview.serverError}</div>}
+        {!!importPreview.errors.length && <div className="alert error import-errors"><strong>Fix these validation errors before importing:</strong><ul>{importPreview.errors.map((item, index) => <li key={`${item}-${index}`}>{item}</li>)}</ul></div>}
+        <div className="import-groups">
+          {importPreview.groups.map(group => <section className="import-party-group" key={normalizePartyName(group.name)}>
+            <div className="import-party-heading"><strong>{group.name}</strong>{importPreview.missingParties.some(name => normalizePartyName(name) === normalizePartyName(group.name)) && <span className="new-party-badge">New party</span>}<span>{group.quantity} cylinder(s) · {group.entries.length} row(s)</span></div>
+            <div className="import-table-scroll"><table className="import-preview-table"><thead><tr><th>Cylinder</th><th>Quantity</th><th>Fill date</th><th>Empty date</th><th>Status</th><th>Notes</th><th>Validation</th></tr></thead><tbody>
+              {group.entries.map(entry => <tr className={entry.validationErrors.length ? 'invalid-import-row' : ''} key={`${entry.rowNumber}-${entry.cylinderNumber}`}><td>{entry.cylinderNumber || '—'}</td><td>{entry.quantity || '—'}</td><td>{entry.fillDate || '—'}</td><td>{entry.emptyDate || '—'}</td><td><span className={`import-status ${entry.validationErrors.length ? 'invalid' : entry.transactionType === 'FULL' ? 'waiting' : 'returned'}`}>{entry.transactionType ? entry.transactionType === 'FULL' ? 'FULL — Issued' : 'EMPTY — Returned' : entry.rawStatus || 'Invalid status'}</span></td><td>{entry.notes || '—'}</td><td>{entry.validationErrors.join('; ') || '—'}</td></tr>)}
+            </tbody></table></div>
+          </section>)}
+        </div>
+        <div className="modal-actions"><button className="button secondary" onClick={() => setImportPreview(null)} disabled={importBusy}>Cancel</button><button className="button primary" onClick={confirmImport} disabled={importBusy || !!importPreview.errors.length || !importPreview.entries.length}>{importBusy ? 'Importing...' : `Confirm import ${importPreview.entries.length} row(s)`}</button></div>
+      </div></div>}
       {partyModal && <div className="modal-backdrop"><div className="modal">
         <div className="modal-header"><h2>Add Party</h2><button className="icon-button" onClick={() => setPartyModal(false)}>×</button></div>
         <label>Party name<input value={partyForm.name} onChange={e => setPartyForm({...partyForm, name: e.target.value})} autoFocus /></label>
@@ -326,7 +483,7 @@ function DataEntry() {
             <label className="button secondary import-file-button"><Upload size={16}/>{importBusy?'Importing...':'Import CSV / Excel'}<input type="file" accept=".csv,.xlsx" onChange={importFile} disabled={importBusy}/></label>
             <button type="button" className="text-button" onClick={downloadImportTemplate}>Download template</button>
           </div>
-          <p className="import-help">File columns: Cylinder Number, Quantity, Notes. Party, date and status use the transaction details above.</p>
+          <p className="import-help">Supports per-row Cylinder Number, Fill Date, Party Name, Status, Empty Date, Quantity and Notes. Selected party/date/status are used only when those columns are absent.</p>
         </section>
       </div>
       <section className="panel">

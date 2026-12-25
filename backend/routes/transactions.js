@@ -7,25 +7,56 @@ const AuditLog = require('../models/AuditLog');
 const { protect } = require('../middleware/auth');
 router.use(protect);
 
-async function createOne(req, item, session) {
+function hasControlCharacters(value) {
+  return Array.from(value).some(character => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127);
+}
+
+function normalizePartyName(value) {
+  return String(value || '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+async function createOne(req, item, session, { strictReturn = false, resolvedParty, cylinders } = {}) {
   if (!item.partyId || !item.cylinderNumber || !item.transactionType)
     throw Object.assign(new Error('Party, cylinder number and status are required'), { status: 400 });
-  const party = await Party.findOne({ _id: item.partyId, agencyId: req.user.agencyId }).session(session);
+  if (!['FULL', 'EMPTY'].includes(item.transactionType))
+    throw Object.assign(new Error('Transaction status must be FULL or EMPTY'), { status: 400 });
+  if (!Number.isInteger(Number(item.quantity || 1)) || Number(item.quantity || 1) < 1)
+    throw Object.assign(new Error('Quantity must be a positive whole number'), { status: 400 });
+  const party = resolvedParty || await Party.findOne({ _id: item.partyId, agencyId: req.user.agencyId }).session(session);
   if (!party) throw Object.assign(new Error('Party not found'), { status: 404 });
-  let cylinder = await Cylinder.findOne({ agencyId: req.user.agencyId, cylinderNumber: String(item.cylinderNumber).trim() }).session(session);
+  const eventDate = new Date(item.transactionDate || new Date());
+  if (Number.isNaN(eventDate.getTime()))
+    throw Object.assign(new Error('Transaction date is invalid'), { status: 400 });
+  const cylinderNumber = String(item.cylinderNumber).trim();
+  let cylinder = cylinders?.get(cylinderNumber);
+  if (!cylinder) cylinder = await Cylinder.findOne({ agencyId: req.user.agencyId, cylinderNumber }).session(session);
   if (!cylinder) cylinder = await Cylinder.create([{ agencyId: req.user.agencyId, cylinderNumber: String(item.cylinderNumber).trim(), currentStatus: item.transactionType }], { session }).then(r => r[0]);
   else {
     cylinder.currentStatus = item.transactionType;
     await cylinder.save({ session });
   }
+  if (cylinders) cylinders.set(cylinderNumber, cylinder);
+  let outstanding;
+  if (item.transactionType === 'EMPTY') {
+    outstanding = await Transaction.findOne({
+      agencyId: req.user.agencyId,
+      partyId: party._id,
+      cylinderId: cylinder._id,
+      transactionType: 'FULL',
+      status: 'WAITING_FOR_RETURN'
+    }).sort({ issueDate: 1, createdAt: 1 }).session(session);
+    if (strictReturn && !outstanding)
+      throw Object.assign(new Error(`No outstanding FULL issue exists for cylinder ${cylinder.cylinderNumber} and party ${party.name}`), { status: 409 });
+    if (strictReturn && outstanding.issueDate && eventDate < outstanding.issueDate)
+      throw Object.assign(new Error(`Return date cannot be before the FULL issue date for cylinder ${cylinder.cylinderNumber}`), { status: 409 });
+  }
   const duplicate = await Transaction.findOne({
     agencyId: req.user.agencyId, partyId: party._id, cylinderId: cylinder._id,
-    transactionType: item.transactionType, transactionDate: new Date(item.transactionDate || new Date()),
-    status: item.transactionType === 'FULL' ? 'WAITING_FOR_RETURN' : { $exists: false }
+    transactionType: item.transactionType, transactionDate: eventDate,
+    ...(strictReturn ? {} : { status: item.transactionType === 'FULL' ? 'WAITING_FOR_RETURN' : { $exists: false } })
   }).session(session);
-  if (item.transactionType === 'FULL' && duplicate)
-    throw Object.assign(new Error(`This cylinder is already issued to this party on this date`), { status: 409 });
-  const eventDate = item.transactionDate || new Date();
+  if ((item.transactionType === 'FULL' || strictReturn) && duplicate)
+    throw Object.assign(new Error(`Duplicate ${item.transactionType} record for cylinder ${cylinder.cylinderNumber} on this date`), { status: 409 });
   let issueDate = item.transactionType === 'FULL' ? eventDate : undefined;
   let status = item.transactionType === 'FULL' ? 'WAITING_FOR_RETURN' : undefined;
   let returnDate = item.transactionType === 'EMPTY' ? eventDate : null;
@@ -39,13 +70,6 @@ async function createOne(req, item, session) {
     createdBy: req.user._id
   }], { session }).then(r => r[0]);
   if (item.transactionType === 'EMPTY') {
-    const outstanding = await Transaction.findOne({
-      agencyId: req.user.agencyId,
-      partyId: party._id,
-      cylinderId: cylinder._id,
-      transactionType: 'FULL',
-      status: 'WAITING_FOR_RETURN'
-    }).sort({ issueDate: 1, createdAt: 1 }).session(session);
     if (outstanding) {
       outstanding.status = 'RETURNED';
       outstanding.returnDate = eventDate;
@@ -80,6 +104,147 @@ router.get('/', async (req, res) => {
     Transaction.countDocuments(filter)
   ]);
   res.json({ rows, total, page, pages: Math.ceil(total / limit) });
+});
+
+router.post('/import', async (req, res) => {
+  const entries = req.body && req.body.entries;
+  if (!Array.isArray(entries) || entries.length === 0)
+    return res.status(400).json({ message: 'At least one import row is required' });
+  if (entries.length > 5000)
+    return res.status(413).json({ message: 'Import is limited to 5,000 rows per file' });
+
+  const errors = [];
+  const normalizedEntries = [];
+  const duplicateKeys = new Set();
+  entries.forEach((entry, index) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      errors.push(`Row ${index + 1}: entry must be an object`);
+      return;
+    }
+    const rowNumber = Number.isInteger(entry.rowNumber) && entry.rowNumber > 0 ? entry.rowNumber : index + 1;
+    const rowErrorCount = errors.length;
+    const partyName = String(entry.partyName || '').trim().replace(/\s+/g, ' ');
+    const cylinderNumber = String(entry.cylinderNumber || '').trim();
+    const transactionType = String(entry.transactionType || '').trim().toUpperCase();
+    const hasDate = entry.transactionDate !== undefined && entry.transactionDate !== null && String(entry.transactionDate).trim() !== '';
+    const rawDate = hasDate ? String(entry.transactionDate).trim() : '';
+    const transactionDate = hasDate ? new Date(rawDate) : new Date(Number.NaN);
+    const quantity = Number(entry.quantity ?? 1);
+    const notes = String(entry.notes || '').trim();
+    if (!partyName || partyName.length > 120 || hasControlCharacters(partyName)) errors.push(`Row ${rowNumber}: party name is missing or invalid`);
+    if (!cylinderNumber || cylinderNumber.length > 100 || hasControlCharacters(cylinderNumber)) errors.push(`Row ${rowNumber}: cylinder number is missing or invalid`);
+    if (!['FULL', 'EMPTY'].includes(transactionType)) errors.push(`Row ${rowNumber}: status must be FULL or EMPTY`);
+    if (Number.isNaN(transactionDate.getTime()) || (/^\d{4}-\d{2}-\d{2}$/.test(rawDate) && transactionDate.toISOString().slice(0, 10) !== rawDate))
+      errors.push(`Row ${rowNumber}: transaction date is invalid`);
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > 1000000) errors.push(`Row ${rowNumber}: quantity must be a positive whole number no greater than 1,000,000`);
+    if (notes.length > 5000) errors.push(`Row ${rowNumber}: notes exceed 5,000 characters`);
+    if (errors.length > rowErrorCount) return;
+
+    const normalizedParty = normalizePartyName(partyName);
+    const duplicateKey = `${normalizedParty}|${cylinderNumber.toLowerCase()}|${transactionDate.toISOString().slice(0, 10)}|${transactionType}`;
+    if (duplicateKeys.has(duplicateKey)) {
+      errors.push(`Row ${rowNumber}: duplicate ${transactionType} entry for cylinder ${cylinderNumber}`);
+      return;
+    }
+    duplicateKeys.add(duplicateKey);
+    normalizedEntries.push({ partyName, normalizedParty, cylinderNumber, transactionType, transactionDate, quantity, notes });
+  });
+  if (errors.length) return res.status(400).json({ message: 'Import validation failed', errors });
+
+  const createMissingParties = req.body.createMissingParties === true;
+  const session = await mongoose.startSession();
+  try {
+    let result;
+    await session.withTransaction(async () => {
+      const partyIds = new Map();
+      const newParties = [];
+      const existingParties = await Party.find({ agencyId: req.user.agencyId }).select('_id name').session(session);
+      const partyByName = new Map();
+      existingParties.forEach(party => {
+        const key = normalizePartyName(party.name);
+        if (!partyByName.has(key)) partyByName.set(key, party);
+      });
+      for (const entry of normalizedEntries) {
+        if (partyIds.has(entry.normalizedParty)) continue;
+        let party = partyByName.get(entry.normalizedParty);
+        if (!party) {
+          if (!createMissingParties)
+            throw Object.assign(new Error(`Party "${entry.partyName}" does not exist. Confirm creation of missing parties to continue.`), { status: 409 });
+          party = await Party.create([{
+            agencyId: req.user.agencyId,
+            name: entry.partyName
+          }], { session }).then(rows => rows[0]);
+          newParties.push(party.name);
+          await AuditLog.create([{
+            agencyId: req.user.agencyId,
+            userId: req.user._id,
+            action: 'CREATE',
+            collectionName: 'parties',
+            recordId: party._id,
+            newData: party.toObject()
+          }], { session });
+          partyByName.set(entry.normalizedParty, party);
+        }
+        partyIds.set(entry.normalizedParty, party);
+      }
+
+      const cylinderNumbers = [...new Set(normalizedEntries.map(entry => entry.cylinderNumber))];
+      const cylinders = new Map((await Cylinder.find({
+        agencyId: req.user.agencyId,
+        cylinderNumber: { $in: cylinderNumbers }
+      }).session(session)).map(cylinder => [cylinder.cylinderNumber, cylinder]));
+      const created = [];
+      const byParty = new Map();
+      let waiting = 0;
+      let returned = 0;
+      const processingEntries = [...normalizedEntries].sort((a, b) =>
+        a.transactionDate - b.transactionDate ||
+        (a.transactionType === 'FULL' ? 0 : 1) - (b.transactionType === 'FULL' ? 0 : 1)
+      );
+      for (const entry of processingEntries) {
+        const party = partyIds.get(entry.normalizedParty);
+        created.push(await createOne(req, {
+          ...entry,
+          partyId: party._id,
+          transactionDate: entry.transactionDate
+        }, session, {
+          strictReturn: true,
+          resolvedParty: party,
+          cylinders
+        }));
+        const summary = byParty.get(entry.normalizedParty) || { name: entry.partyName, entries: 0, quantity: 0 };
+        summary.entries += 1;
+        summary.quantity += entry.quantity;
+        byParty.set(entry.normalizedParty, summary);
+        if (entry.transactionType === 'FULL') waiting += entry.quantity;
+        else returned += entry.quantity;
+      }
+      for (const cylinder of cylinders.values()) {
+        const latestTransaction = await Transaction.findOne({
+          agencyId: req.user.agencyId,
+          cylinderId: cylinder._id
+        }).sort({ transactionDate: -1, createdAt: -1 }).session(session);
+        if (latestTransaction) {
+          cylinder.currentStatus = latestTransaction.transactionType;
+          await cylinder.save({ session });
+        }
+      }
+      result = {
+        imported: created.length,
+        newParties,
+        parties: [...byParty.values()],
+        summary: { waiting, returned }
+      };
+    });
+    res.status(201).json({ message: `Successfully imported ${result.imported} cylinder entries`, ...result });
+  } catch (error) {
+    const transactionUnsupported = /transaction numbers are only allowed|replica set|mongos/i.test(error.message || '');
+    res.status(transactionUnsupported ? 503 : (error.status || 400)).json({
+      message: transactionUnsupported
+        ? 'Atomic import requires a MongoDB replica set or sharded cluster'
+        : error.message
+    });
+  } finally { await session.endSession(); }
 });
 
 router.post('/bulk', async (req, res) => {
