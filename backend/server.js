@@ -10,6 +10,7 @@ app.use(helmet());
 const allowedOrigins = new Set([
   'http://localhost:5173',
   'http://127.0.0.1:5173',
+  'https://srinivasa-agency.vercel.app',
   'https://srinivasa-agency-m6167jpo6-forw9661-6968.vercel.app',
   ...(process.env.CLIENT_URL || '').split(',').map(origin => origin.trim()).filter(Boolean)
 ]);
@@ -18,7 +19,7 @@ app.use(cors({
     if (!origin || allowedOrigins.has(origin)) return callback(null, true);
     return callback(Object.assign(new Error('Origin is not allowed by CORS'), { status: 403, expose: true }));
   },
-  credentials: true,
+  credentials: false,
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization']
 }));
@@ -70,17 +71,18 @@ app.use((req, res) => {
 });
 
 async function start() {
+  const port = process.env.PORT || 5000;
+  app.listen(port, () =>
+    console.log(`Backend listening on port ${port}`)
+  );
+
   try {
     if (!process.env.MONGODB_URI) throw new Error('MONGODB_URI is not configured');
     mongoose.connection.on('disconnected', () => console.error('MongoDB disconnected'));
     mongoose.connection.on('reconnected', () => console.log('MongoDB reconnected'));
     await mongoose.connect(process.env.MONGODB_URI);
-    app.listen(process.env.PORT || 5000, () =>
-      console.log(`Backend listening on port ${process.env.PORT || 5000}`)
-    );
   } catch (error) {
     console.error('Failed to connect to MongoDB:', error.message);
-    process.exit(1);
   }
 }
 start();
