@@ -199,6 +199,7 @@ function DataEntry() {
   const [partyForm, setPartyForm] = useState({ name: '', phone: '', address: '', notes: '' });
   const [date, setDate] = useState(new Date().toISOString().slice(0,10));
   const [type, setType] = useState('FULL');
+  const [multiPartyEntry, setMultiPartyEntry] = useState(false);
   const [paste, setPaste] = useState('');
   const [rows, setRows] = useState([]);
   const [notes, setNotes] = useState('');
@@ -226,7 +227,7 @@ function DataEntry() {
   const fillSlots = () => {
     const values = paste.split(/[\s,\n]+/).map(v => v.trim()).filter(Boolean);
     const unique = [...new Set(values)];
-    setRows(unique.map(cylinderNumber => ({ cylinderNumber, quantity: 1, notes })));
+    setRows(unique.map(cylinderNumber => ({ cylinderNumber, quantity: 1, partyId: multiPartyEntry ? partyId : '', notes })));
   };
   const importFile = async (event) => {
     const file = event.target.files?.[0];
@@ -412,16 +413,36 @@ function DataEntry() {
   };
   const save = async () => {
     setMessage(''); setError('');
-    if (!partyId) return setError('Select a party');
     if (!rows.length) return setError('Add at least one cylinder');
-    if (rows.some(row => !row.cylinderNumber.trim() || !Number.isInteger(Number(row.quantity)) || Number(row.quantity) < 1))
-      return setError('Each cylinder needs an identifier and a positive whole-number quantity');
+    const invalidRows = rows.map((row, index) => ({
+      row,
+      index
+    })).filter(({ row }) => !row.cylinderNumber.trim() || !Number.isInteger(Number(row.quantity)) || Number(row.quantity) < 1);
+    if (invalidRows.length)
+      return setError(`Check cylinder number and quantity on row(s): ${invalidRows.map(({ index }) => index + 1).join(', ')}`);
+    const missingPartyRows = multiPartyEntry ? rows.reduce((missing, row, index) => {
+      if (!row.partyId) missing.push(index + 1);
+      return missing;
+    }, []) : [];
+    if (missingPartyRows.length)
+      return setError(`Select a party for row(s): ${missingPartyRows.join(', ')}`);
+    if (!multiPartyEntry && !partyId) return setError('Select a party');
     const numbers = rows.map(row => row.cylinderNumber.trim().toLowerCase());
     if (new Set(numbers).size !== numbers.length)
       return setError('Duplicate cylinder numbers are present. Remove duplicates before saving.');
     try {
-      await api.post('/transactions/bulk', { entries: rows.map(r => ({ partyId, cylinderNumber: r.cylinderNumber, transactionDate: date, transactionType: type, quantity: r.quantity, notes: r.notes })) });
-      setMessage(`${rows.length} transaction(s) saved successfully`);
+      await api.post('/transactions/bulk', { entries: rows.map(row => ({
+        partyId: multiPartyEntry ? row.partyId : partyId,
+        cylinderNumber: row.cylinderNumber.trim(),
+        transactionDate: date,
+        transactionType: type,
+        quantity: Number(row.quantity),
+        notes: row.notes
+      })) });
+      const partyCount = new Set(rows.map(row => multiPartyEntry ? row.partyId : partyId)).size;
+      setMessage(multiPartyEntry
+        ? `${rows.length} transaction(s) saved successfully for ${partyCount} parties`
+        : `${rows.length} transaction(s) saved successfully`);
       setRows([]); setPaste('');
     } catch (err) { setError(errorText(err)); }
   };
@@ -467,10 +488,18 @@ function DataEntry() {
           <div className="form-grid">
             <label>Fill Date<input type="date" value={date} onChange={e => setDate(e.target.value)} /></label>
             <label>
-              <span className="field-label-row">Party <button type="button" className="text-button" onClick={() => setPartyModal(true)}>+ Add party</button></span>
+              <span className="field-label-row">{multiPartyEntry ? 'Default party' : 'Party'} <button type="button" className="text-button" onClick={() => setPartyModal(true)}>+ Add party</button></span>
               <select value={partyId} onChange={e => setPartyId(e.target.value)}><option value="">Select party</option>{parties.map(p => <option key={p._id} value={p._id}>{p.name}</option>)}</select>
             </label>
           </div>
+          <label className="multi-party-toggle">
+            <input type="checkbox" checked={multiPartyEntry} onChange={event => {
+              const enabled = event.target.checked;
+              setMultiPartyEntry(enabled);
+              if (enabled) setRows(current => current.map(row => ({ ...row, partyId: row.partyId || partyId })));
+            }} />
+            <div><span>Multi-Party Entry</span><small>Choose a party on each row. Quick Paste starts with the form party.</small></div>
+          </label>
           <label>Status / Consent</label>
           <div className="status-toggle"><button type="button" className={type === 'FULL' ? 'active full' : ''} onClick={() => setType('FULL')}>FULL — Issued</button><button type="button" className={type === 'EMPTY' ? 'active empty' : ''} onClick={() => setType('EMPTY')}>EMPTY — Returned</button></div>
           <label>Notes / Remarks<textarea value={notes} onChange={e => setNotes(e.target.value)} placeholder="Optional remarks" /></label>
@@ -488,12 +517,17 @@ function DataEntry() {
       </div>
       <section className="panel">
         <div className="panel-header"><div><h2>Cylinder entries</h2><p>{rows.length} slot(s) ready</p></div>{rows.length > 0 && <button className="button secondary" onClick={() => setRows([])}>Clear</button>}</div>
-        {rows.map((r,i) => <div className="entry-row" key={i}>
-          <span>{i+1}</span><input value={r.cylinderNumber} onChange={e => setRows(rows.map((x,j) => j === i ? {...x,cylinderNumber:e.target.value} : x))} aria-label="Cylinder number" />
-          <input type="number" min="1" value={r.quantity} onChange={e => setRows(rows.map((x,j) => j === i ? {...x,quantity:Number(e.target.value)} : x))} />
-          <input value={r.notes} onChange={e => setRows(rows.map((x,j) => j === i ? {...x,notes:e.target.value} : x))} placeholder="Remarks" />
-          <button className="icon-button danger" onClick={() => setRows(rows.filter((_,j) => j !== i))}><Trash2 size={17}/></button>
-        </div>)}
+        <div className={`entry-rows-scroll${multiPartyEntry ? ' multi-party' : ''}`}>
+          {multiPartyEntry && rows.length > 0 && <div className="entry-row-head multi-party"><span>#</span><span>Cylinder Number</span><span>Quantity</span><span>Party</span><span>Remarks</span><span></span></div>}
+          {rows.map((r,i) => <div className={`entry-row${multiPartyEntry ? ' multi-party' : ''}`} key={i}>
+            <span>{i+1}</span>
+            <input value={r.cylinderNumber} onChange={e => setRows(current => current.map((x,j) => j === i ? {...x,cylinderNumber:e.target.value} : x))} aria-label="Cylinder number" />
+            <input type="number" min="1" value={r.quantity} onChange={e => setRows(current => current.map((x,j) => j === i ? {...x,quantity:Number(e.target.value)} : x))} aria-label="Quantity" />
+            {multiPartyEntry && <select value={r.partyId || ''} onChange={e => setRows(current => current.map((x,j) => j === i ? {...x,partyId:e.target.value} : x))} aria-label={`Party for cylinder ${r.cylinderNumber || i+1}`}><option value="">Select party</option>{parties.map(p => <option key={p._id} value={p._id}>{p.name}</option>)}</select>}
+            <input value={r.notes} onChange={e => setRows(current => current.map((x,j) => j === i ? {...x,notes:e.target.value} : x))} placeholder="Remarks" aria-label="Remarks" />
+            <button className="icon-button danger" onClick={() => setRows(current => current.filter((_,j) => j !== i))} aria-label={`Remove cylinder row ${i+1}`}><Trash2 size={17}/></button>
+          </div>)}
+        </div>
         {rows.length === 0 && <div className="empty-state">Paste cylinder numbers or import a CSV / Excel file, then review the entries.</div>}
         {rows.length > 0 && <div className="save-bar"><button className="button primary" onClick={save}>Save {rows.length} Entry(ies)</button></div>}
       </section>

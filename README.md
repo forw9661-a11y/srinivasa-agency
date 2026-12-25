@@ -30,7 +30,9 @@ Set `VITE_API_URL` in `frontend/.env` to `http://localhost:5000/api` locally or 
 - Database: allow the backend host in MongoDB Atlas Network Access.
 - The frontend build is created with `npm run build`.
 
-## Multi-party cylinder import
-From **Data Entry**, import a CSV or XLSX file with columns such as `Cylinder Number`, `Fill Date`, `Party Name`, `Status / Consent`, `Empty Date`, `Quantity`, and `Notes / Remarks`. Header aliases such as `Cylinder No`, `Customer Name`, `Date`, `Status`, and `Remarks` are also accepted. Party, date, and status can fall back to the transaction form only when their corresponding spreadsheet column is absent.
+## Multi-party entry and import
+From **Data Entry**, keep **Multi-Party Entry** off to use the existing single-party workflow, or turn it on to choose a party independently for each manual cylinder row. Quick Paste continues to create rows in either mode.
+
+Import a CSV or XLSX file with columns such as `Cylinder Number`, `Fill Date`, `Party Name`, `Status / Consent`, `Empty Date`, `Quantity`, and `Notes / Remarks`. Header aliases such as `Cylinder No`, `Customer Name`, `Date`, `Status`, and `Remarks` are also accepted. Party, date, and status can fall back to the transaction form only when their corresponding spreadsheet column is absent.
 
 The preview groups rows by normalized party name, flags invalid rows, and identifies parties not yet in the agency. Missing parties are created only after confirmation. The authenticated import API validates the whole batch and saves party creation, transactions, cylinder updates, and audit records in one MongoDB transaction; imports are limited to 5,000 rows per request. EMPTY rows require an outstanding FULL issue for the same party and cylinder.
