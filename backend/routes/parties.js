@@ -23,8 +23,22 @@ router.post('/', async (req, res) => {
 router.put('/:id', async (req, res) => {
   const previous = await Party.findOne({ _id: req.params.id, agencyId: req.user.agencyId });
   if (!previous) return res.status(404).json({ message: 'Party not found' });
+  const name = typeof req.body.name === 'string' ? req.body.name.trim() : previous.name;
+  if (!name) return res.status(400).json({ message: 'Party name is required' });
+  if (name !== previous.name) {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const duplicate = await Party.findOne({
+      agencyId: req.user.agencyId,
+      name: { $regex: `^${escaped}$`, $options: 'i' },
+      _id: { $ne: previous._id }
+    });
+    if (duplicate) return res.status(409).json({ message: 'A party with this name already exists' });
+  }
   const previousData = previous.toObject();
-  Object.assign(previous, req.body);
+  previous.name = name;
+  if (typeof req.body.phone === 'string') previous.phone = req.body.phone.trim();
+  if (typeof req.body.address === 'string') previous.address = req.body.address.trim();
+  if (typeof req.body.notes === 'string') previous.notes = req.body.notes.trim();
   await previous.save();
   await AuditLog.create({ agencyId: req.user.agencyId, userId: req.user._id, action: 'UPDATE', collectionName: 'parties', recordId: previous._id, previousData, newData: req.body });
   res.json(previous);

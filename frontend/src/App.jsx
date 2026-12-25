@@ -222,18 +222,20 @@ function DataEntry() {
 function Parties() {
   const [rows,setRows]=useState([]); const [search,setSearch]=useState('');
   const [modal,setModal]=useState(false); const [form,setForm]=useState({name:'',phone:'',address:'',notes:''});
+  const [editingParty,setEditingParty]=useState(null);
   const [ledger,setLedger]=useState(null); const [error,setError]=useState('');
   const load=()=>api.get('/parties',{params:{search}}).then(r=>setRows(r.data)).catch(console.error);
   useEffect(() => { load(); }, [search]);
-  const save=async()=>{setError('');try{await api.post('/parties',form);setModal(false);setForm({name:'',phone:'',address:'',notes:''});load();}catch(e){setError(errorText(e));}};
+  const save=async()=>{setError('');try{if(editingParty)await api.put(`/parties/${editingParty._id}`,form);else await api.post('/parties',form);setModal(false);setEditingParty(null);setForm({name:'',phone:'',address:'',notes:''});load();}catch(e){setError(errorText(e));}};
+  const editParty=(party)=>{setEditingParty(party);setForm({name:party.name,phone:party.phone||'',address:party.address||'',notes:party.notes||''});setError('');setModal(true);};
   const openLedger=async(p)=>{const r=await api.get(`/parties/${p._id}/ledger`);setLedger(r.data);};
   const remove=async(p)=>{if(!window.confirm(`Delete ${p.name}? Historical parties cannot be deleted if they have transactions.`))return;try{await api.delete(`/parties/${p._id}`);load();}catch(e){alert(errorText(e));}};
   const exportLedger=()=>{if(!ledger)return;const doc=new jsPDF();doc.text('SRINIVASA AGENCY',14,14);doc.text('Party Ledger',14,22);doc.text(ledger.party.name,14,30);autoTable(doc,{startY:38,head:[['Date','Cylinder','Issued','Returned','Balance','Remarks']],body:ledger.ledger.map(r=>[new Date(r.transactionDate).toLocaleDateString(),r.cylinderId?.cylinderNumber||'-',r.issued,r.returned,r.balance,r.notes||''])});doc.save(`ledger-${ledger.party.name}.pdf`);};
   return <>
     <PageHeader title="Party-Wise Ledger" subtitle="Manage parties and individual balances" action={<button className="button primary" onClick={()=>setModal(true)}><Plus size={17}/> Add Party</button>} />
-    {modal&&<div className="modal-backdrop"><div className="modal"><div className="modal-header"><h2>Add Party</h2><button className="icon-button" onClick={()=>setModal(false)}>×</button></div>{error&&<div className="alert error">{error}</div>}<label>Party name<input value={form.name} onChange={e=>setForm({...form,name:e.target.value})}/></label><div className="form-grid"><label>Phone<input value={form.phone} onChange={e=>setForm({...form,phone:e.target.value})}/></label><label>Address<input value={form.address} onChange={e=>setForm({...form,address:e.target.value})}/></label></div><label>Notes<textarea value={form.notes} onChange={e=>setForm({...form,notes:e.target.value})}/></label><div className="modal-actions"><button className="button secondary" onClick={()=>setModal(false)}>Cancel</button><button className="button primary" onClick={save}>Save Party</button></div></div></div>}
+    {modal&&<div className="modal-backdrop"><div className="modal"><div className="modal-header"><h2>{editingParty?'Rename / Edit Party':'Add Party'}</h2><button className="icon-button" onClick={()=>{setModal(false);setEditingParty(null);}}>×</button></div>{error&&<div className="alert error">{error}</div>}<label>Party name<input value={form.name} onChange={e=>setForm({...form,name:e.target.value})}/></label><div className="form-grid"><label>Phone<input value={form.phone} onChange={e=>setForm({...form,phone:e.target.value})}/></label><label>Address<input value={form.address} onChange={e=>setForm({...form,address:e.target.value})}/></label></div><label>Notes<textarea value={form.notes} onChange={e=>setForm({...form,notes:e.target.value})}/></label><div className="modal-actions"><button className="button secondary" onClick={()=>{setModal(false);setEditingParty(null);}}>Cancel</button><button className="button primary" onClick={save}>{editingParty?'Save Changes':'Save Party'}</button></div></div></div>}
     {ledger&&<div className="modal-backdrop"><div className="modal wide"><div className="modal-header"><div><h2>{ledger.party.name}</h2><p>{ledger.party.phone||''}</p></div><button className="icon-button" onClick={()=>setLedger(null)}>×</button></div><div className="party-summary"><div><span>Issued</span><strong>{ledger.summary.issued}</strong></div><div><span>Returned</span><strong>{ledger.summary.returned}</strong></div><div><span>Outstanding</span><strong className={ledger.summary.outstanding<0?'negative':''}>{ledger.summary.outstanding}</strong></div></div><div className="table-wrap party-cylinder-table"><table><thead><tr><th>Cylinder</th><th>Issue Date</th><th>Return Date</th><th>Duration</th><th>Status</th></tr></thead><tbody>{(ledger.cylinders||[]).map(r=><tr key={r._id}><td><strong>{r.cylinderNumber||'-'}</strong></td><td>{r.issueDate?new Date(r.issueDate).toLocaleDateString():new Date(r.transactionDate).toLocaleDateString()}</td><td>{r.returnDate?new Date(r.returnDate).toLocaleDateString():<span className="dash">—</span>}</td><td>{r.waitingDays}d</td><td><span className={`badge ${r.returned?'green':'purple'}`}>{r.returned?'Returned':'Waiting for return'}</span></td></tr>)}</tbody></table></div><div className="table-wrap"><table><thead><tr><th>Date</th><th>Cylinder</th><th>Issued</th><th>Returned</th><th>Balance</th><th>Remarks</th></tr></thead><tbody>{ledger.ledger.map(r=><tr key={r._id}><td>{new Date(r.transactionDate).toLocaleDateString()}</td><td>{r.cylinderId?.cylinderNumber}</td><td>{r.issued}</td><td>{r.returned}</td><td><strong>{r.balance}</strong></td><td>{r.notes||'-'}</td></tr>)}</tbody></table></div><div className="modal-actions"><button className="button secondary" onClick={()=>setLedger(null)}>Close</button><button className="button primary" onClick={exportLedger}><Download size={16}/> Export PDF</button></div></div></div>}
-    <section className="panel"><div className="toolbar"><div className="search-box"><Search size={17}/><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search parties"/></div></div><div className="table-wrap"><table><thead><tr><th>Party Name</th><th>Phone</th><th>Address</th><th>Created</th><th>Actions</th></tr></thead><tbody>{rows.map(p=><tr key={p._id}><td><strong>{p.name}</strong></td><td>{p.phone||'-'}</td><td>{p.address||'-'}</td><td>{new Date(p.createdAt).toLocaleDateString()}</td><td><div className="row-actions"><button className="icon-button" onClick={()=>openLedger(p)} title="View ledger"><Eye size={16}/></button><button className="icon-button danger" onClick={()=>remove(p)} title="Delete"><Trash2 size={16}/></button></div></td></tr>)}</tbody></table>{rows.length===0&&<div className="empty-state">No parties found</div>}</div></section>
+    <section className="panel"><div className="toolbar"><div className="search-box"><Search size={17}/><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search parties"/></div></div><div className="table-wrap"><table><thead><tr><th>Party Name</th><th>Phone</th><th>Address</th><th>Created</th><th>Actions</th></tr></thead><tbody>{rows.map(p=><tr key={p._id}><td><strong>{p.name}</strong></td><td>{p.phone||'-'}</td><td>{p.address||'-'}</td><td>{new Date(p.createdAt).toLocaleDateString()}</td><td><div className="row-actions"><button className="icon-button" onClick={()=>openLedger(p)} title="View ledger"><Eye size={16}/></button><button className="icon-button" onClick={()=>editParty(p)} title="Rename party"><Edit3 size={16}/></button><button className="icon-button danger" onClick={()=>remove(p)} title="Delete"><Trash2 size={16}/></button></div></td></tr>)}</tbody></table>{rows.length===0&&<div className="empty-state">No parties found</div>}</div></section>
   </>;
 }
 
@@ -257,6 +259,17 @@ function Cylinders() {
     if(!window.confirm('Delete this cylinder issue history record?'))return;
     await api.delete(`/transactions/${record._id}`);
     load();
+  };
+  const renameCylinder=async(group)=>{
+    const current=group.cylinderNumber;
+    const cylinderId=group.items[0]?.cylinderId?._id;
+    if(!cylinderId)return;
+    const cylinderNumber=window.prompt('New cylinder number',current)?.trim();
+    if(!cylinderNumber||cylinderNumber===current)return;
+    try{
+      await api.put(`/cylinders/${cylinderId}`,{cylinderNumber});
+      load();
+    }catch(error){window.alert(errorText(error));}
   };
   const editRecord=async(record)=>{
     const date=window.prompt('Full issue date (YYYY-MM-DD)',(record.issueDate||record.transactionDate||'').slice(0,10));
@@ -295,7 +308,7 @@ function Cylinders() {
       {filtered.map(group=><section className="cylinder-card" key={group.cylinderNumber}>
         <div className="cylinder-card-header">
           <div><h2>{group.cylinderNumber}</h2><span className="item-count">{group.items.length} record(s)</span></div>
-          <div className="row-actions"><button className="pdf-button" onClick={()=>exportGroup(group)}><FileText size={15}/> PDF</button><button className="icon-button danger" onClick={()=>{if(window.confirm(`Delete all issue records for cylinder ${group.cylinderNumber}?`)) group.items.forEach(deleteRecord)}}><Trash2 size={16}/></button></div>
+          <div className="row-actions"><button className="pdf-button" onClick={()=>exportGroup(group)}><FileText size={15}/> PDF</button><button className="icon-button" onClick={()=>renameCylinder(group)} title="Rename cylinder"><Edit3 size={16}/></button><button className="icon-button danger" onClick={()=>{if(window.confirm(`Delete all issue records for cylinder ${group.cylinderNumber}?`)) group.items.forEach(deleteRecord)}}><Trash2 size={16}/></button></div>
         </div>
         <div className="table-wrap"><table className="tracking-table"><thead><tr><th>Party Name</th><th>Full Date / Notes</th><th>Empty Date</th><th>Status</th><th>Actions</th></tr></thead><tbody>
           {group.items.map(record=>{

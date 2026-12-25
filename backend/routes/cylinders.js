@@ -2,6 +2,7 @@ const router = require('express').Router();
 const Cylinder = require('../models/Cylinder');
 const Transaction = require('../models/Transaction');
 const Setting = require('../models/Setting');
+const AuditLog = require('../models/AuditLog');
 const { protect } = require('../middleware/auth');
 router.use(protect);
 
@@ -18,6 +19,34 @@ router.post('/', async (req, res) => {
     const cylinder = await Cylinder.create({ agencyId: req.user.agencyId, cylinderNumber: req.body.cylinderNumber.trim(), currentStatus: req.body.currentStatus || 'EMPTY' });
     res.status(201).json(cylinder);
   } catch (error) { res.status(409).json({ message: 'Cylinder number already exists' }); }
+});
+router.put('/:id', async (req, res) => {
+  const cylinderNumber = String(req.body.cylinderNumber || '').trim();
+  if (!cylinderNumber) return res.status(400).json({ message: 'Cylinder number is required' });
+  const cylinder = await Cylinder.findOne({ _id: req.params.id, agencyId: req.user.agencyId });
+  if (!cylinder) return res.status(404).json({ message: 'Cylinder not found' });
+  if (cylinder.cylinderNumber !== cylinderNumber) {
+    const escaped = cylinderNumber.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const duplicate = await Cylinder.findOne({
+      agencyId: req.user.agencyId,
+      cylinderNumber: { $regex: `^${escaped}$`, $options: 'i' },
+      _id: { $ne: cylinder._id }
+    });
+    if (duplicate) return res.status(409).json({ message: 'A cylinder with this number already exists' });
+  }
+  const previousData = cylinder.toObject();
+  cylinder.cylinderNumber = cylinderNumber;
+  await cylinder.save();
+  await AuditLog.create({
+    agencyId: req.user.agencyId,
+    userId: req.user._id,
+    action: 'RENAME',
+    collectionName: 'cylinders',
+    recordId: cylinder._id,
+    previousData,
+    newData: cylinder.toObject()
+  });
+  res.json(cylinder);
 });
 router.get('/tracking', async (req, res) => {
   const issueFilter = { agencyId: req.user.agencyId, transactionType: 'FULL' };
